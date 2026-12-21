@@ -465,7 +465,7 @@ function sortResults(items) {
     return items;
 }
 
-function applyTableFiltersAndSort() {
+function applyTableFiltersAndSort(restoring = false) {
     const config = TAB_CONFIG[state.currentTab];
     const columns = config?.columns || [];
     let filtered = [...state.originalResults];
@@ -487,6 +487,7 @@ function applyTableFiltersAndSort() {
     state.lastResults = filtered;
     renderTableHeaders();
     renderResults(filtered);
+    savePriceLink(restoring);
 }
 
 // Render Functions
@@ -789,7 +790,8 @@ function renderResults(items) {
         let cardContent = '';
         
         config.columns.forEach(col => {
-            const content = formatCellContent(item, col);
+            const content = col.key === 'maTbmt' && item.maTbmt
+                ? share.tbmt(item.maTbmt) : formatCellContent(item, col);
             tr += `<td class="${col.class || ''}">${content}</td>`;
             
             if (col.key !== 'stt') {
@@ -860,7 +862,51 @@ window.goToPage = function(page) {
     performSearch();
 };
 
-async function performSearch() {
+const priceFields = {
+    q: 'search-keyword', match: 'match-type', contractor: 'contractor',
+    investor: 'investor', decision: 'decision-number', from: 'date-from', to: 'date-to',
+    decisionFrom: 'decision-date-from', decisionTo: 'decision-date-to',
+    min: 'min-quantity', form: 'bid-form-select', medicine: 'medicine-type-select',
+    size: 'page-size-select'
+};
+let priceRequest = 0;
+let appliedPrice;
+function savePriceLink(replace = false) {
+    if (!appliedPrice) return;
+    const filters = Object.entries(state.colFilters).map(([k, set]) => [k, [...set]]);
+    share.save({...appliedPrice, sort: state.sortOrder, column: state.sortCol,
+        direction: state.sortDir, filters: filters.length ? JSON.stringify(filters) : ''}, replace);
+}
+
+function restorePrice() {
+    const params = share.initial;
+    if (!params.has('tab') && !params.has('q')) return;
+    const tab = params.get('tab');
+    if (Object.hasOwn(TAB_CONFIG, tab)) switchTab(tab);
+    share.restore(priceFields);
+    state.pageSize = Number($('page-size-select').value);
+    state.pageNumber = share.page;
+    share.restore({sort: 'sort-select'});
+    state.sortOrder = $('sort-select').value;
+    const valid = key => TAB_CONFIG[state.currentTab].columns.some(c => c.key === key);
+    if (valid(params.get('column')) && ['asc','desc'].includes(params.get('direction'))) {
+        state.sortCol = params.get('column');
+        state.sortDir = params.get('direction');
+    }
+    const filters = {};
+    try {
+        for (const [key, values] of JSON.parse(params.get('filters') || '[]')) {
+            if (valid(key) && Array.isArray(values)) filters[key] = new Set(values);
+        }
+    } catch { /* Ignore invalid shared filters. */ }
+    performSearch(filters, true);
+}
+
+async function performSearch(filters = {}, restoring = false) {
+    const request = ++priceRequest;
+    $('share-link').disabled = true;
+    const criteria = {...share.read(priceFields), tab: state.currentTab, page: state.pageNumber + 1};
+    criteria.contractor ||= $('contractor-mobile')?.value.trim();
     state.isLoading = true;
     state.hasSearched = true;
     $('loading-overlay').classList.remove('hidden');
@@ -898,21 +944,23 @@ async function performSearch() {
 
         const data = await response.json();
         
+        if (request !== priceRequest) return;
+        appliedPrice = criteria;
         const pageData = data?.page || {};
         let items = pageData.content || [];
         state.totalElements = pageData.totalElements || 0;
 
         // Client-side filter by Hình thức LCNT (bidForm)
-        const selectedBidForm = $('bid-form-select')?.value;
+        const selectedBidForm = criteria.form;
         if (selectedBidForm) {
             items = items.filter(it => it.bidForm === selectedBidForm);
             // Note: totalElements from server is kept; displayed count may differ for this page
         }
 
         state.originalResults = [...items];
-        state.colFilters = {};
+        state.colFilters = filters;
         closeColumnFilterPopover();
-        applyTableFiltersAndSort();
+        applyTableFiltersAndSort(restoring);
 
         renderPagination();
         updateStats();
@@ -925,6 +973,7 @@ async function performSearch() {
         }
 
     } catch (error) {
+        if (request !== priceRequest) return;
         console.error('Search error:', error);
         if ($('error-desc')) {
             $('error-desc').textContent = error.message || 'Không thể kết nối đến máy chủ. Vui lòng thử lại!';
@@ -936,6 +985,7 @@ async function performSearch() {
         state.totalElements = 0;
         updateStats();
     } finally {
+        if (request !== priceRequest) return;
         state.isLoading = false;
         $('loading-overlay')?.classList.add('hidden');
     }
@@ -1207,7 +1257,7 @@ function validateHasInput() {
     const dateTo    = $('date-to')?.value?.trim();
     const minQty    = $('min-quantity')?.value?.trim();
 
-    if (keyword || contractor || investor || decNum || dateFrom || dateTo || minQty) {
+    if ($('decision-date-from').value || $('decision-date-to').value || $('bid-form-select').value || keyword || contractor || investor || decNum || dateFrom || dateTo || minQty) {
         return true;
     }
 
@@ -1361,7 +1411,15 @@ function init() {
     $('date-from').value = `${pad(oneYearAgo.getDate())}/${pad(oneYearAgo.getMonth()+1)}/${oneYearAgo.getFullYear()}`;
     $('date-to').value = `${pad(today.getDate())}/${pad(today.getMonth()+1)}/${today.getFullYear()}`;
 
+    const mobile = $('contractor-mobile');
+    if (mobile) {
+        for (const [a,b] of [[mobile,$('contractor')],[$('contractor'),mobile]]) {
+            a.addEventListener('input', () => b.value = a.value);
+        }
+    }
     fetchCategories();
+    restorePrice();
+    if (mobile) mobile.value = $('contractor').value;
 }
 
 document.addEventListener('DOMContentLoaded', init);

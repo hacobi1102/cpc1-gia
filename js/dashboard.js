@@ -6,6 +6,7 @@
  */
 
 const API = {
+    RESULT: '/o/egp-portal-contractor-selection-v2/services/expose/contractor-input-result/get?token=dummy',
     SEARCH:        '/o/egp-portal-contractor-selection-v2/services/smart/search?token=dummy',
     KHLCNT_DETAIL: '/o/egp-portal-contractor-selection-v2/services/expose/lcnt/bid-po-bidp-plan-project-view/get-by-id?token=dummy',
 };
@@ -67,8 +68,17 @@ document.addEventListener('DOMContentLoaded', () => {
     initTabs();
     initFilters();
     initFlatpickr();
-    restoreTabFilters(state.tab); // ẩn bộ lọc thừa ngay từ đầu
-    doBrowse();
+    const params = share.initial;
+    if (Object.hasOwn(tabStates, params.get('tab'))) state.tab = params.get('tab');
+    document.querySelectorAll('.dtab').forEach(b => b.classList.toggle('dtab--active', b.dataset.tab === state.tab));
+    restoreTabFilters(state.tab);
+    share.restore(dashboardFields);
+    state.page = share.page;
+    state.pageSize = Number($('d-pagesize').value);
+    const keyword = params.get('q') || (!params.has('size') && selectedCode) || '';
+    $('d-keyword').value = keyword;
+    if (keyword) doGlobalSearch(keyword);
+    else doBrowse();
 });
 
 // Flatpickr instances (to allow programmatic clear)
@@ -165,7 +175,7 @@ function initFilters() {
     });
     $('d-medicine-cat').addEventListener('change', () => { if (state.mode === 'browse') { state.page = 0; doBrowse(); } });
     $('d-status').addEventListener('change', () => { if (state.mode === 'browse') { state.page = 0; doBrowse(); } });
-    $('d-detail-close').addEventListener('click', hideDetail);
+    $('d-detail-close').addEventListener('click', () => { hideDetail(); share.save(currentLink); });
 }
 
 function enterSearchMode(keyword) {
@@ -219,7 +229,55 @@ function getSearchFilters() {
     return filters;
 }
 
+const dashboardFields = {cat:'d-medicine-cat', status:'d-status', size:'d-pagesize',
+    from:'d-date-from', to:'d-date-to'};
+let selectedCode = share.initial.get('notifyNo') || share.initial.get('planNo');
+let listVersion = 0, detailVersion = 0, currentLink;
+const browseRange = ['since','until'].map(key => share.initial.get(key));
+function startList(keyword) {
+    const version = ++listVersion;
+    $('share-link').disabled = true;
+    hideDetail();
+    const fields = share.read(dashboardFields);
+    const [since,until] = getLast30Days();
+    currentLink = {tab:state.tab, page:state.page+1, size:state.pageSize,
+        ...(keyword ? {q:keyword,from:fields.from,to:fields.to} :
+            {cat:fields.cat,status:fields.status,since,until})};
+    const code = selectedCode;
+    selectedCode = null;
+    return {version,code};
+}
+
+function finishList(code) {
+    const index = code ? state.results.findIndex(i => (i.notifyNo || i.planNo) === code) : -1;
+    if (index >= 0) selectItem(index, true);
+    else if (code) {
+        share.save({...currentLink, [share.initial.has('planNo') ? 'planNo' : 'notifyNo']:code}, true);
+        $('d-detail-title').textContent = code;
+        $('d-detail-body').textContent = 'Đang tìm lại gói thầu theo mã…';
+        showDetail();
+        resolveCode(code, ++detailVersion);
+    } else share.save(currentLink, listVersion === 1);
+}
+
+async function resolveCode(code, version) {
+    try {
+        const result = await postJSON(API.SEARCH, [{pageNumber:0,pageSize:20,query:[{
+            index:'es-contractor-selection',keyWord:code,matchType:'all-1',
+            matchFields:['notifyNo','planNo'],filters:[]}]}]);
+        if (version !== detailVersion) return;
+        const item = result.page.content.find(i => i.notifyNo === code ||
+            (i.type === 'es-plan-project-p' && i.planNo === code));
+        if (!item) throw new Error();
+        if (guessTabKey(item) === 'khlcnt') loadKhlcntDetail(item, version);
+        else showTbmtDetail(item, version);
+    } catch {
+        if (version === detailVersion) $('d-detail-body').textContent = 'Không tìm thấy gói thầu theo mã đã chia sẻ.';
+    }
+}
+
 async function doGlobalSearch(keyword) {
+    const {version,code} = startList(keyword);
     enterSearchMode(keyword);
     showLoading(true);
     hideEmpty();
@@ -237,21 +295,27 @@ async function doGlobalSearch(keyword) {
         if (sortHint) query.sort = sortHint;
         const payload = [{ pageSize: state.pageSize, pageNumber: state.page, query: [query] }];
         const data = await postJSON(API.SEARCH, payload);
+        if (version !== listVersion) return;
         if (data && data.page) {
             state.results = (data.page.content || []).map(item => ({ ...item, _tabKey: guessTabKey(item) }));
             state.totalElements = data.page.totalElements || 0;
             renderResults();
             renderPagination();
             renderStats();
+            finishList(code);
         } else {
             state.results = [];
             state.totalElements = 0;
             showEmpty('Không tìm thấy kết quả.');
         }
     } catch (e) {
-        console.error('Global search error:', e);
+        if (version !== listVersion) return;
         state.results = [];
-        showEmpty('Lỗi khi tìm kiếm. Vui lòng thử lại.');
+        state.totalElements = 0;
+        renderResults();
+        renderPagination();
+        renderStats();
+        showEmpty('Không tải được kết quả. Vui lòng thử lại.');
     }
     showLoading(false);
 }
@@ -264,6 +328,7 @@ function guessTabKey(item) {
 }
 
 async function doBrowse() {
+    const {version,code} = startList();
     const tab = state.tab;
     const cat = $('d-medicine-cat').value;
     const statusFilter = $('d-status').value;
@@ -279,21 +344,27 @@ async function doBrowse() {
         if (sort) query.sort = sort;
         const payload = [{ pageSize: state.pageSize, pageNumber: state.page, query: [query] }];
         const data = await postJSON(API.SEARCH, payload);
+        if (version !== listVersion) return;
         if (data && data.page) {
             state.results = (data.page.content || []).map(item => ({ ...item, _tabKey: tab }));
             state.totalElements = data.page.totalElements || 0;
             renderResults();
             renderPagination();
             renderStats();
+            finishList(code);
         } else {
             state.results = [];
             state.totalElements = 0;
             renderResults();
         }
     } catch (e) {
-        console.error('Browse error:', e);
+        if (version !== listVersion) return;
         state.results = [];
+        state.totalElements = 0;
         renderResults();
+        renderPagination();
+        renderStats();
+        showEmpty('Không tải được kết quả. Vui lòng thử lại.');
     }
     showLoading(false);
 }
@@ -339,6 +410,7 @@ function getBrowseFilters(tab, cat, statusFilter) {
 }
 
 function getLast30Days() {
+    if (browseRange.every(v => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(v))) return browseRange;
     const now = new Date();
     const from = new Date(now);
     from.setDate(from.getDate() - 30);
@@ -358,7 +430,7 @@ function renderResults() {
         const div = document.createElement('div');
         div.innerHTML = renderCard(item, i);
         const card = div.firstElementChild;
-        card.addEventListener('click', () => selectItem(i));
+        card.addEventListener('click', e => { if (!e.target.closest('a')) selectItem(i); });
         frag.appendChild(card);
     });
     container.appendChild(frag);
@@ -377,12 +449,12 @@ function renderCard(item, index) {
         ? '<span class="dcard__tab-badge dcard__tab-badge--' + TAB_BADGE[item._tabKey].cls + '">' + TAB_BADGE[item._tabKey].label + '</span>' : '';
     const loc = item.locations && item.locations[0] ? item.locations[0].provName : '';
     let winningHtml = '';
-    if (item.statusForNotify === 'CNTTT' && item.contractorName) {
+    if (item.statusForNotify === 'CNTTT' && item.contractorName?.length) {
         const names = Array.isArray(item.contractorName) ? item.contractorName : [item.contractorName];
         winningHtml = '<div class="dcard__winning">' + escHtml(names[0]) + (names.length > 1 ? ' (+' + (names.length-1) + ')' : '') + '</div>';
     }
     return '<div class="dcard' + isSelected + '" data-index="' + index + '">' +
-        '<div class="dcard__top"><span class="dcard__code">' + escHtml(code) + '</span><span class="dcard__status dcard__status--' + status.cls + '">' + status.label + '</span>' + tabBadge + '<span class="dcard__date">Đăng: ' + date + '</span></div>' +
+        '<div class="dcard__top"><span class="dcard__code">' + (item.notifyNo ? share.tbmt(code) : escHtml(code)) + '</span><span class="dcard__status dcard__status--' + status.cls + '">' + escHtml(status.label) + '</span>' + tabBadge + '<span class="dcard__date">Đăng: ' + date + '</span></div>' +
         '<div class="dcard__name">' + escHtml(bidName) + '</div>' +
         '<div class="dcard__investor">' + escHtml(investor) + '</div>' +
         '<div class="dcard__bottom"><span class="dcard__price">💰 ' + price + '</span>' +
@@ -391,16 +463,20 @@ function renderCard(item, index) {
         winningHtml + '</div>';
 }
 
-function selectItem(index) {
+function selectItem(index, restoring = false) {
     state.selectedItem = index;
     const item = state.results[index];
     if (!item) return;
     document.querySelectorAll('.dcard').forEach((c, i) => c.classList.toggle('dcard--selected', i === index));
-    if (item._tabKey === 'khlcnt') loadKhlcntDetail(item);
-    else showTbmtDetail(item);
+    const version = ++detailVersion;
+    const plan = item._tabKey === 'khlcnt';
+    share.save({...currentLink, ...(plan ? {planNo:item.planNo} : {notifyNo:item.notifyNo})}, restoring);
+    $('d-detail').scrollTop = 0;
+    if (plan) loadKhlcntDetail(item, version);
+    else showTbmtDetail(item, version);
 }
 
-function showTbmtDetail(item) {
+function showTbmtDetail(item, version) {
     const status = getStatus(item.statusForNotify);
     const code = item.notifyNo || '';
     const planNo = item.planNo || '';
@@ -411,46 +487,43 @@ function showTbmtDetail(item) {
     const loc = item.locations && item.locations[0] ? item.locations[0].provName : '';
     const linkType = 'tbmt';
 
-    let html = '<div class="ddetail__section"><div class="ddetail__status dcard__status--' + status.cls + '">' + status.label + '</div>' +
+    let html = '<div class="ddetail__section"><div class="ddetail__status dcard__status--' + status.cls + '">' + escHtml(status.label) + '</div>' +
         '<table class="ddetail__table">' +
-        '<tr><th>Mã TBMT</th><td><a href="' + MSC_BASE + '?render=url-redirect&type=' + linkType + '&code=' + code + '" target="_blank" class="ddetail__link">' + escHtml(code) + ' ↗</a></td></tr>' +
-        '<tr><th>Mã KHLCNT</th><td>' + (planNo ? '<a href="' + MSC_BASE + '?render=url-redirect&type=khlcnt&code=' + planNo + '" target="_blank" class="ddetail__link">' + escHtml(planNo) + ' ↗</a>' : '—') + '</td></tr>' +
+        '<tr><th>Mã TBMT</th><td><a href="' + MSC_BASE + '?render=url-redirect&type=' + linkType + '&code=' + encodeURIComponent(code) + '" target="_blank" class="ddetail__link">' + escHtml(code) + ' ↗</a></td></tr>' +
+        '<tr><th>Mã KHLCNT</th><td>' + (planNo ? '<a href="' + MSC_BASE + '?render=url-redirect&type=khlcnt&code=' + encodeURIComponent(planNo) + '" target="_blank" class="ddetail__link">' + escHtml(planNo) + ' ↗</a>' : '—') + '</td></tr>' +
         '<tr><th>Tên gói thầu</th><td>' + escHtml(bidName) + '</td></tr>' +
         '<tr><th>Chủ đầu tư</th><td>' + escHtml(investor) + '</td></tr>' +
         '<tr><th>Giá gói thầu</th><td>' + prices.map(formatPrice).join('<br>') + '</td></tr>' +
-        '<tr><th>Lĩnh vực</th><td>' + investField + '</td></tr>' +
-        '<tr><th>Hình thức</th><td>' + (item.bidForm || '—') + '</td></tr>' +
-        '<tr><th>Phương thức</th><td>' + (item.bidMode || '—') + '</td></tr>' +
+        '<tr><th>Lĩnh vực</th><td>' + escHtml(investField) + '</td></tr>' +
+        '<tr><th>Hình thức</th><td>' + escHtml(item.bidForm || '—') + '</td></tr>' +
+        '<tr><th>Phương thức</th><td>' + escHtml(item.bidMode || '—') + '</td></tr>' +
         '<tr><th>Địa điểm</th><td>' + escHtml(loc) + '</td></tr>' +
         '<tr><th>Ngày đăng tải</th><td>' + formatDate(item.publicDate) + '</td></tr>' +
         '<tr><th>Thời điểm mở thầu</th><td>' + formatDate(item.bidOpenDate) + '</td></tr>' +
         '<tr><th>Thời điểm đóng thầu</th><td>' + formatDate(item.bidCloseDate) + '</td></tr>' +
         '</table></div>';
 
-    if (item.statusForNotify === 'CNTTT' && item.contractorName) {
-        const names = Array.isArray(item.contractorName) ? item.contractorName : [item.contractorName];
-        const winPrices = Array.isArray(item.bidWinningPrice) ? item.bidWinningPrice : [];
-        html += '<div class="ddetail__section"><h4 class="ddetail__section-title">🏆 Nhà thầu trúng thầu</h4>' +
-            '<table class="ddetail__data-table"><thead><tr><th>#</th><th>Nhà thầu</th><th>Giá trúng</th></tr></thead><tbody>' +
-            names.map((n, i) => '<tr><td>' + (i+1) + '</td><td>' + escHtml(n) + '</td><td>' + (winPrices[i] ? formatPrice(winPrices[i]) : '—') + '</td></tr>').join('') +
-            '</tbody></table>' + (item.priceInit ? '<div class="ddetail__note">Giá dự toán: ' + formatPrice(item.priceInit) + '</div>' : '') + '</div>';
-    }
+    const awarded = item.statusForNotify === 'CNTTT';
+    if (awarded) html += '<section class="ddetail__section" id="awards" aria-live="polite"></section>';
 
-    html += '<div class="ddetail__section ddetail__actions"><a href="' + MSC_BASE + '?render=url-redirect&type=' + linkType + '&code=' + code + '" target="_blank" class="ddetail__ext-link">🔗 Mở trên muasamcong.mpi.gov.vn</a></div>';
+    html += '<div class="ddetail__section ddetail__actions"><a href="' + MSC_BASE + '?render=url-redirect&type=' + linkType + '&code=' + encodeURIComponent(code) + '" target="_blank" class="ddetail__ext-link">🔗 Mở trên muasamcong.mpi.gov.vn</a></div>';
     $('d-detail-title').textContent = code;
     $('d-detail-body').innerHTML = html;
     showDetail();
+    if (awarded) loadAwards(item, version);
 }
 
-async function loadKhlcntDetail(item) {
+async function loadKhlcntDetail(item, version) {
     $('d-detail-title').textContent = item.planNo || 'KHLCNT';
     $('d-detail-body').innerHTML = '<div class="dloading"><div class="dloading__spinner"></div><p>Đang tải chi tiết...</p></div>';
     showDetail();
     try {
         const data = await postJSON(API.KHLCNT_DETAIL, { id: item.id });
+        if (version !== detailVersion) return;
         if (data) renderKhlcntDetail(item, data);
         else $('d-detail-body').innerHTML = '<p>Không tải được chi tiết.</p>';
     } catch (e) {
+        if (version !== detailVersion) return;
         $('d-detail-body').innerHTML = '<p>Lỗi khi tải chi tiết.</p>';
     }
 }
@@ -460,7 +533,7 @@ function renderKhlcntDetail(item, data) {
     const bidList = data.bidpPlanDetailToProjectList || [];
     const planNo = plan.planNo || item.planNo || '';
     let html = '<div class="ddetail__section"><table class="ddetail__table">' +
-        '<tr><th>Mã KHLCNT</th><td><a href="' + MSC_BASE + '?render=url-redirect&type=khlcnt&code=' + planNo + '" target="_blank" class="ddetail__link">' + escHtml(planNo) + ' ↗</a></td></tr>' +
+        '<tr><th>Mã KHLCNT</th><td><a href="' + MSC_BASE + '?render=url-redirect&type=khlcnt&code=' + encodeURIComponent(planNo) + '" target="_blank" class="ddetail__link">' + escHtml(planNo) + ' ↗</a></td></tr>' +
         '<tr><th>Tên kế hoạch</th><td>' + escHtml(plan.name || '—') + '</td></tr>' +
         '<tr><th>Chủ đầu tư</th><td>' + escHtml(plan.investorName || '—') + '</td></tr>' +
         '<tr><th>Số quyết định</th><td>' + (plan.decisionNo || '—') + '</td></tr>' +
@@ -474,12 +547,13 @@ function renderKhlcntDetail(item, data) {
             bidList.map((b, i) => '<tr><td>' + (i+1) + '</td><td>' + escHtml(b.bidName || '') + '</td><td>' + formatPrice(b.bidPrice) + '</td><td>' + (b.bidForm || '') + '</td></tr>').join('') +
             '</tbody></table></div>';
     }
-    html += '<div class="ddetail__section ddetail__actions"><a href="' + MSC_BASE + '?render=url-redirect&type=khlcnt&code=' + planNo + '" target="_blank" class="ddetail__ext-link">🔗 Mở trên muasamcong.mpi.gov.vn</a></div>';
+    html += '<div class="ddetail__section ddetail__actions"><a href="' + MSC_BASE + '?render=url-redirect&type=khlcnt&code=' + encodeURIComponent(planNo) + '" target="_blank" class="ddetail__ext-link">🔗 Mở trên muasamcong.mpi.gov.vn</a></div>';
     $('d-detail-body').innerHTML = html;
 }
 
 function showDetail() { $('d-detail').classList.remove('hidden'); $('d-detail').classList.add('ddetail--open'); }
 function hideDetail() {
+    ++detailVersion;
     $('d-detail').classList.add('hidden'); $('d-detail').classList.remove('ddetail--open');
     state.selectedItem = null;
     document.querySelectorAll('.dcard').forEach(c => c.classList.remove('dcard--selected'));
@@ -567,5 +641,44 @@ async function postJSON(url, payload, timeoutMs = 30000) {
         return resp.json();
     } finally {
         clearTimeout(timer);
+    }
+}
+
+function awardRows(result) {
+    const lots = result?.lotResultDTO?.length ? result.lotResultDTO : [result];
+    return lots.flatMap(lot => (lot?.contractorList || [])
+        .filter(c => c.bidResult == null ? !!lot.winningCode && lot.winningCode === c.orgCode : String(c.bidResult) === '1')
+        .map(c => ({
+            lot: lot.lotNo || '—', title: lot.lotName || lot.bidName || '',
+            name: c.ventureName || c.orgFullname || c.newContractorName || c.contractorName || c.orgCode || '—',
+            price: c.bidWiningPrice ?? c.bidWinningPrice
+        })));
+}
+
+async function loadAwards(item, version) {
+    const panel = $('awards');
+    const heading = '<h4 class="ddetail__section-title">🏆 Nhà thầu trúng thầu</h4>';
+    panel.innerHTML = heading + 'Đang tải kết quả theo lô…';
+    try {
+        if (!item.inputResultId) throw new Error();
+        const data = await postJSON(API.RESULT, {id:item.inputResultId});
+        if (version !== detailVersion) return;
+        const rows = awardRows(data.bideContractorInputResultDTO);
+        if (!rows.length) throw new Error();
+        const money = new Intl.NumberFormat('vi-VN', {maximumFractionDigits: 10});
+        panel.innerHTML = heading + '<div class="award-scroll"><table class="ddetail__data-table">' +
+            '<caption>' + rows.length + ' dòng kết quả trúng thầu</caption>' +
+            '<thead><tr><th>Mã lô / Tên lô</th><th>Nhà thầu</th><th>Giá trúng (₫)</th></tr></thead><tbody>' +
+            rows.map(r => '<tr><td><strong>' + escHtml(r.lot) + '</strong><br>' + escHtml(r.title) +
+                '</td><td>' + escHtml(r.name) + '</td><td>' +
+                (r.price != null && r.price !== '' && Number.isFinite(Number(r.price)) ? money.format(r.price) : '—') +
+                '</td></tr>').join('') + '</tbody></table></div>';
+    } catch {
+        if (version !== detailVersion) return;
+        const names = [item.contractorName].flat().filter(Boolean);
+        panel.innerHTML = heading + '<p>Chưa có dữ liệu chi tiết theo lô. Vui lòng đối chiếu tại Mua sắm công.</p>' +
+            (names.length ? '<p>Tên từ kết quả tìm kiếm</p><ul>' + names.map(n => '<li>' + escHtml(n) + '</li>').join('') + '</ul>' : '') +
+            (item.inputResultId ? '<button type="button" class="dfilter__btn">Thử lại</button>' : '');
+        panel.querySelector('button')?.addEventListener('click', () => loadAwards(item, version));
     }
 }

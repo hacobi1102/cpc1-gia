@@ -730,3 +730,9 @@ body {
   border-top: 1px solid var(--border);
   background: var(--surface);
 }
+.award-scroll { overflow-x: auto; }
+.award-scroll caption { text-align: left; padding-bottom: 8px; }
+.award-scroll td { vertical-align: top; overflow-wrap: anywhere; }
+.award-scroll td:last-child { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+.ddetail { min-width: 0; }
+.dcard__code a { color: inherit; }
